@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { createClient } from '@supabase/supabase-js';
 import {
   Activity,
   ArrowDown,
@@ -26,6 +27,10 @@ const AFFILIATE_LINK =
 const DB_KEY = 'sat_stockity_tool_db_v1';
 const SESSION_KEY = 'sat_stockity_current_uid_v1';
 const TWELVE_DATA_API_KEY = import.meta.env.VITE_TWELVE_DATA_API_KEY || 'demo';
+const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
+const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
+const supabase =
+  SUPABASE_URL && SUPABASE_ANON_KEY ? createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
 
 const MARKET_ASSETS = [
   { asset: 'BTC/USD', symbol: 'BTCUSDT', source: 'binance', market: 'Crypto', expiry: '1 Minute' },
@@ -40,7 +45,19 @@ const MARKET_ASSETS = [
   { asset: 'USD/CAD', symbol: 'USD/CAD', source: 'twelvedata', market: 'Forex Major', expiry: '1 Minute' },
 ];
 
-function readDb() {
+async function loadDb() {
+  if (!supabase) return readLocalDb();
+
+  const { data, error } = await supabase
+    .from('stockity_trader_verifications')
+    .select('id,email,trader_id,status,created_at,updated_at')
+    .order('created_at', { ascending: false });
+
+  if (error) throw error;
+  return { submissions: data.map(fromSupabaseSubmission) };
+}
+
+function readLocalDb() {
   const stored = localStorage.getItem(DB_KEY);
   if (!stored) return { submissions: [] };
   try {
@@ -55,8 +72,34 @@ function writeDb(db) {
   window.dispatchEvent(new Event('sat-db-updated'));
 }
 
-function upsertSubmission(payload) {
-  const db = readDb();
+async function upsertSubmission(payload) {
+  if (supabase) {
+    const { data: existing, error: findError } = await supabase
+      .from('stockity_trader_verifications')
+      .select('id,status,created_at')
+      .eq('trader_id', payload.traderId)
+      .maybeSingle();
+
+    if (findError) throw findError;
+
+    const row = {
+      email: payload.email,
+      trader_id: payload.traderId,
+      status: existing?.status ?? 'Pending',
+    };
+
+    const query = existing
+      ? supabase.from('stockity_trader_verifications').update(row).eq('id', existing.id).select().single()
+      : supabase.from('stockity_trader_verifications').insert(row).select().single();
+
+    const { data, error } = await query;
+    if (error) throw error;
+    localStorage.setItem(SESSION_KEY, payload.traderId);
+    window.dispatchEvent(new Event('sat-db-updated'));
+    return fromSupabaseSubmission(data);
+  }
+
+  const db = readLocalDb();
   const now = new Date().toISOString();
   const existingIndex = db.submissions.findIndex((item) => item.traderId === payload.traderId);
   const submission = {
@@ -79,22 +122,56 @@ function upsertSubmission(payload) {
   return submission;
 }
 
-function setSubmissionStatus(id, status) {
-  const db = readDb();
+async function setSubmissionStatus(id, status) {
+  if (supabase) {
+    const { error } = await supabase
+      .from('stockity_trader_verifications')
+      .update({ status })
+      .eq('id', id);
+    if (error) throw error;
+    window.dispatchEvent(new Event('sat-db-updated'));
+    return;
+  }
+
+  const db = readLocalDb();
   db.submissions = db.submissions.map((item) =>
     item.id === id ? { ...item, status, updatedAt: new Date().toISOString() } : item,
   );
   writeDb(db);
 }
 
+function fromSupabaseSubmission(row) {
+  return {
+    id: row.id,
+    email: row.email,
+    traderId: row.trader_id,
+    status: row.status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 function useDatabase() {
-  const [db, setDb] = useState(readDb);
+  const [db, setDb] = useState({ submissions: [] });
 
   useEffect(() => {
-    const sync = () => setDb(readDb());
+    let active = true;
+    const sync = async () => {
+      try {
+        const nextDb = await loadDb();
+        if (active) setDb(nextDb);
+      } catch {
+        if (active) setDb(readLocalDb());
+      }
+    };
+
+    sync();
+    const refreshTimer = setInterval(sync, supabase ? 5000 : 30000);
     window.addEventListener('storage', sync);
     window.addEventListener('sat-db-updated', sync);
     return () => {
+      active = false;
+      clearInterval(refreshTimer);
       window.removeEventListener('storage', sync);
       window.removeEventListener('sat-db-updated', sync);
     };
@@ -362,12 +439,18 @@ function LockScreen({ user, navigate }) {
   const [email, setEmail] = useState(user?.email ?? '');
   const [traderId, setTraderId] = useState(user?.traderId ?? '');
   const [submitted, setSubmitted] = useState(Boolean(user));
+  const [submitError, setSubmitError] = useState('');
 
-  function submitVerification(event) {
+  async function submitVerification(event) {
     event.preventDefault();
     if (!email.trim() || !traderId.trim()) return;
-    upsertSubmission({ email: email.trim(), traderId: traderId.trim() });
-    setSubmitted(true);
+    try {
+      setSubmitError('');
+      await upsertSubmission({ email: email.trim(), traderId: traderId.trim() });
+      setSubmitted(true);
+    } catch {
+      setSubmitError('Verification could not be submitted. Please try again in a moment.');
+    }
   }
 
   return (
@@ -425,6 +508,8 @@ function LockScreen({ user, navigate }) {
           </label>
           <button className="secondary-action" type="submit">Submit for Verification</button>
         </form>
+
+        {submitError && <div className="market-error">{submitError}</div>}
 
         {submitted && (
           <div className="status-card pending">

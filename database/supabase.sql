@@ -29,16 +29,31 @@ for each row execute function public.set_updated_at();
 
 alter table public.stockity_trader_verifications enable row level security;
 
+drop policy if exists "Allow public verification submit"
+on public.stockity_trader_verifications;
+
 create policy "Allow public verification submit"
 on public.stockity_trader_verifications
 for insert
 with check (status = 'Pending');
+
+drop policy if exists "Allow user to read own verification by trader id"
+on public.stockity_trader_verifications;
 
 create policy "Allow user to read own verification by trader id"
 on public.stockity_trader_verifications
 for select
 using (true);
 
+drop policy if exists "Allow admin prototype status updates"
+on public.stockity_trader_verifications;
+
+create policy "Allow admin prototype status updates"
+on public.stockity_trader_verifications
+for update
+using (true)
+with check (status in ('Pending', 'Active', 'Rejected'));
+
 -- Production note:
--- Restrict update access to an authenticated admin role or Edge Function.
--- Do not expose direct status updates from the public anon key.
+-- This prototype update policy keeps the hidden /admin route working without a custom backend.
+-- For production, restrict update access to an authenticated admin role or Edge Function.
